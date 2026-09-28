@@ -9,8 +9,13 @@
 #
 # Requirements:
 # - the build container runs RELEASE;
-# - for out-of-tree Rust modules, a native build: proc-macro rust/*.so in
-#   linux-headers are build-host binaries.
+# - for out-of-tree Rust modules, a native build: the Rust crate metadata pins
+#   proc-macros built for the build host.
+#
+# The kernel version carries the headers kind, so package names tell them apart:
+# - rustbin: native build, linux-headers carry the Rust artifacts and
+#   provide linux-headers-BRANCH-LINUXFAMILY-RELEASE-rustbin;
+# - rustnohdr: cross build, the kernel has Rust, linux-headers have no Rust artifacts.
 #
 # Usage:  ./compile.sh kernel BOARD=... BRANCH=... RELEASE=trixie ENABLE_EXTENSIONS="kernel-rust-distro"
 # Do not combine with kernel-rust.
@@ -26,6 +31,15 @@ RUST_KERNEL_SAMPLES="${RUST_KERNEL_SAMPLES:-no}"
 # Resolved by host_dependencies_ready, used by custom_kernel_make_params.
 declare -g KERNEL_RUST_DISTRO_SYSROOT=""
 
+# rustbin or rustnohdr, see the header.
+function _kernel_rust_distro_headers_kind() {
+	if [[ "${HOSTARCH:-$(dpkg --print-architecture)}" == "${ARCH}" ]]; then
+		echo "rustbin"
+	else
+		echo "rustnohdr"
+	fi
+}
+
 function extension_prepare_config__kernel_rust_distro() {
 	if declare -F add_host_dependencies__add_rust_compiler > /dev/null; then
 		exit_with_error "${EXTENSION}: do not enable together with kernel-rust"
@@ -40,7 +54,10 @@ function extension_prepare_config__kernel_rust_distro() {
 	declare -g KERNEL_IMAGE_EXTRA_PROVIDES="${KERNEL_IMAGE_EXTRA_PROVIDES:+${KERNEL_IMAGE_EXTRA_PROVIDES}, }linux-image-${BRANCH}-${LINUXFAMILY}-${RELEASE}"
 	declare -g KERNEL_DTB_EXTRA_PROVIDES="${KERNEL_DTB_EXTRA_PROVIDES:+${KERNEL_DTB_EXTRA_PROVIDES}, }linux-dtb-${BRANCH}-${LINUXFAMILY}-${RELEASE}"
 	declare -g KERNEL_HEADERS_EXTRA_PROVIDES="${KERNEL_HEADERS_EXTRA_PROVIDES:+${KERNEL_HEADERS_EXTRA_PROVIDES}, }linux-headers-${BRANCH}-${LINUXFAMILY}-${RELEASE}"
-	declare -g KERNEL_HEADERS_EXTRA_DEPENDS="${KERNEL_HEADERS_EXTRA_DEPENDS:+${KERNEL_HEADERS_EXTRA_DEPENDS}, }rustc (= ${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]})"
+	if [[ "$(_kernel_rust_distro_headers_kind)" == "rustbin" ]]; then
+		KERNEL_HEADERS_EXTRA_PROVIDES+=", linux-headers-${BRANCH}-${LINUXFAMILY}-${RELEASE}-rustbin"
+		declare -g KERNEL_HEADERS_EXTRA_DEPENDS="${KERNEL_HEADERS_EXTRA_DEPENDS:+${KERNEL_HEADERS_EXTRA_DEPENDS}, }rustc (= ${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]})"
+	fi
 }
 
 function add_host_dependencies__kernel_rust_distro() {
@@ -52,10 +69,8 @@ function host_dependencies_ready__kernel_rust_distro() {
 	if [[ "${HOSTRELEASE}" != "${RELEASE}" ]]; then
 		exit_with_error "${EXTENSION}: build container runs '${HOSTRELEASE}', target is '${RELEASE}'" "they must match"
 	fi
-	local host_arch
-	host_arch="$(dpkg --print-architecture)"
-	if [[ "${host_arch}" != "${ARCH}" ]]; then
-		display_alert "${EXTENSION}: cross build ${host_arch} -> ${ARCH}" "proc-macro rust/*.so in linux-headers are ${host_arch} binaries: out-of-tree Rust modules will not build on the target" "wrn"
+	if [[ "$(_kernel_rust_distro_headers_kind)" != "rustbin" ]]; then
+		display_alert "${EXTENSION}: cross build ${HOSTARCH:-$(dpkg --print-architecture)} -> ${ARCH}" "linux-headers without Rust artifacts: out-of-tree Rust modules need a native build" "wrn"
 	fi
 
 	local want="${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]}" have
@@ -83,7 +98,8 @@ function artifact_kernel_version_parts__kernel_rust_distro() {
 	short="$(echo -n "${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]:-}" | sha256sum | cut -c1-4)"
 	artifact_version_parts["_RREL"]="${RELEASE}"
 	artifact_version_parts["_RRUSTC"]="rustc${short}"
-	artifact_version_part_order+=("0086-_RREL" "0087-_RRUSTC")
+	artifact_version_parts["_RHDR"]="$(_kernel_rust_distro_headers_kind)"
+	artifact_version_part_order+=("0086-_RREL" "0087-_RRUSTC" "0088-_RHDR")
 }
 
 function custom_kernel_config__kernel_rust_distro() {
@@ -118,6 +134,10 @@ function pre_package_kernel_headers__kernel_rust_distro() {
 	# shellcheck disable=SC2154 # kernel_work_dir is defined in the calling packaging function
 	if ! grep -q "^CONFIG_RUST=y" "${kernel_work_dir}/include/config/auto.conf" 2> /dev/null; then
 		exit_with_error "${EXTENSION}: kernel built without CONFIG_RUST"
+	fi
+	if [[ "$(_kernel_rust_distro_headers_kind)" != "rustbin" ]]; then
+		display_alert "Not adding Rust artifacts to linux-headers" "${EXTENSION}: cross build" "info"
+		return 0
 	fi
 
 	declare -a rust_artifacts=()
