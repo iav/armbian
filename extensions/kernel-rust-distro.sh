@@ -7,15 +7,17 @@
 # rustc, rustfmt, bindgen and rust-src packages of RELEASE, installed in the
 # build container, and linux-headers depend on that rustc package version.
 #
-# Requirements:
-# - the build container runs RELEASE;
-# - for out-of-tree Rust modules, a native build: the Rust crate metadata pins
-#   proc-macros built for the build host.
+# Requirement: the build container runs RELEASE.
 #
-# The kernel version carries the headers kind, so package names tell them apart:
+# The Rust crate metadata of the kernel pins proc-macros built for the build
+# host, so a cross build cannot ship ready Rust artifacts for the target. The
+# kernel version carries the headers kind, so package names tell them apart:
 # - rustbin: native build, linux-headers carry the Rust artifacts and
 #   provide linux-headers-BRANCH-LINUXFAMILY-RELEASE-rustbin;
-# - rustnohdr: cross build, the kernel has Rust, linux-headers have no Rust artifacts.
+# - rustsrc: cross build, linux-headers carry the rust/ sources and the rustc
+#   commands of the kernel build, a header_postinst.d hook rebuilds the Rust
+#   crates on the target before DKMS; they provide
+#   linux-headers-BRANCH-LINUXFAMILY-RELEASE-rustsrc.
 #
 # Usage:  ./compile.sh kernel BOARD=... BRANCH=... RELEASE=trixie ENABLE_EXTENSIONS="kernel-rust-distro"
 # Do not combine with kernel-rust.
@@ -31,12 +33,12 @@ RUST_KERNEL_SAMPLES="${RUST_KERNEL_SAMPLES:-no}"
 # Resolved by host_dependencies_ready, used by custom_kernel_make_params.
 declare -g KERNEL_RUST_DISTRO_SYSROOT=""
 
-# rustbin or rustnohdr, see the header.
+# rustbin or rustsrc, see the header.
 function _kernel_rust_distro_headers_kind() {
 	if [[ "${HOSTARCH:-$(dpkg --print-architecture)}" == "${ARCH}" ]]; then
 		echo "rustbin"
 	else
-		echo "rustnohdr"
+		echo "rustsrc"
 	fi
 }
 
@@ -54,9 +56,12 @@ function extension_prepare_config__kernel_rust_distro() {
 	declare -g KERNEL_IMAGE_EXTRA_PROVIDES="${KERNEL_IMAGE_EXTRA_PROVIDES:+${KERNEL_IMAGE_EXTRA_PROVIDES}, }linux-image-${BRANCH}-${LINUXFAMILY}-${RELEASE}"
 	declare -g KERNEL_DTB_EXTRA_PROVIDES="${KERNEL_DTB_EXTRA_PROVIDES:+${KERNEL_DTB_EXTRA_PROVIDES}, }linux-dtb-${BRANCH}-${LINUXFAMILY}-${RELEASE}"
 	declare -g KERNEL_HEADERS_EXTRA_PROVIDES="${KERNEL_HEADERS_EXTRA_PROVIDES:+${KERNEL_HEADERS_EXTRA_PROVIDES}, }linux-headers-${BRANCH}-${LINUXFAMILY}-${RELEASE}"
-	if [[ "$(_kernel_rust_distro_headers_kind)" == "rustbin" ]]; then
-		KERNEL_HEADERS_EXTRA_PROVIDES+=", linux-headers-${BRANCH}-${LINUXFAMILY}-${RELEASE}-rustbin"
-		declare -g KERNEL_HEADERS_EXTRA_DEPENDS="${KERNEL_HEADERS_EXTRA_DEPENDS:+${KERNEL_HEADERS_EXTRA_DEPENDS}, }rustc (= ${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]})"
+	local kind rustc_version="${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]}"
+	kind="$(_kernel_rust_distro_headers_kind)"
+	KERNEL_HEADERS_EXTRA_PROVIDES+=", linux-headers-${BRANCH}-${LINUXFAMILY}-${RELEASE}-${kind}"
+	declare -g KERNEL_HEADERS_EXTRA_DEPENDS="${KERNEL_HEADERS_EXTRA_DEPENDS:+${KERNEL_HEADERS_EXTRA_DEPENDS}, }rustc (= ${rustc_version})"
+	if [[ "${kind}" == "rustsrc" ]]; then
+		KERNEL_HEADERS_EXTRA_DEPENDS+=", rust-src (= ${rustc_version})"
 	fi
 }
 
@@ -69,8 +74,8 @@ function host_dependencies_ready__kernel_rust_distro() {
 	if [[ "${HOSTRELEASE}" != "${RELEASE}" ]]; then
 		exit_with_error "${EXTENSION}: build container runs '${HOSTRELEASE}', target is '${RELEASE}'" "they must match"
 	fi
-	if [[ "$(_kernel_rust_distro_headers_kind)" != "rustbin" ]]; then
-		display_alert "${EXTENSION}: cross build ${HOSTARCH:-$(dpkg --print-architecture)} -> ${ARCH}" "linux-headers without Rust artifacts: out-of-tree Rust modules need a native build" "wrn"
+	if [[ "$(_kernel_rust_distro_headers_kind)" == "rustsrc" ]]; then
+		display_alert "${EXTENSION}: cross build ${HOSTARCH:-$(dpkg --print-architecture)} -> ${ARCH}" "linux-headers rebuild the Rust crates on the target" "info"
 	fi
 
 	local want="${KERNEL_RUST_DISTRO_RUSTC[${RELEASE}]}" have
@@ -128,18 +133,30 @@ function kernel_config_finalized__kernel_rust_distro() {
 }
 
 function pre_package_kernel_headers__kernel_rust_distro() {
-	# Out-of-tree Rust modules need the crate metadata (rust/*.rmeta), proc-macro
-	# dylibs (rust/*.so) and, with CONFIG_RUST_INLINE_HELPERS, rust/helpers/*.bc.
-	# The set varies per kernel version and config, so copy by glob.
 	# shellcheck disable=SC2154 # kernel_work_dir is defined in the calling packaging function
 	if ! grep -q "^CONFIG_RUST=y" "${kernel_work_dir}/include/config/auto.conf" 2> /dev/null; then
 		exit_with_error "${EXTENSION}: kernel built without CONFIG_RUST"
 	fi
-	if [[ "$(_kernel_rust_distro_headers_kind)" != "rustbin" ]]; then
-		display_alert "Not adding Rust artifacts to linux-headers" "${EXTENSION}: cross build" "info"
-		return 0
+	if [[ "$(_kernel_rust_distro_headers_kind)" == "rustbin" ]]; then
+		_kernel_rust_distro_add_artifacts
+	else
+		_kernel_rust_distro_add_sources
 	fi
+}
 
+# Copy relative paths from the kernel tree into linux-headers.
+function _kernel_rust_distro_copy_to_headers() {
+	# shellcheck disable=SC2154 # headers_target_dir is defined in the calling packaging function
+	tar -c -f - -C "${kernel_work_dir}" "$@" | tar -xf - -C "${headers_target_dir}"
+	if [[ "${PIPESTATUS[0]}" -ne 0 || "${PIPESTATUS[1]}" -ne 0 ]]; then
+		exit_with_error "${EXTENSION}: failed to copy Rust files into linux-headers"
+	fi
+}
+
+function _kernel_rust_distro_add_artifacts() {
+	# Out-of-tree Rust modules need the crate metadata (rust/*.rmeta), proc-macro
+	# dylibs (rust/*.so) and, with CONFIG_RUST_INLINE_HELPERS, rust/helpers/*.bc.
+	# The set varies per kernel version and config, so copy by glob.
 	declare -a rust_artifacts=()
 	local f
 	for f in "${kernel_work_dir}/rust/"*.rmeta "${kernel_work_dir}/rust/"*.so "${kernel_work_dir}/rust/helpers/"*.bc; do
@@ -152,11 +169,59 @@ function pre_package_kernel_headers__kernel_rust_distro() {
 	fi
 
 	display_alert "Adding Rust artifacts to linux-headers" "${EXTENSION}: ${#rust_artifacts[@]} files" "info"
-	# shellcheck disable=SC2154 # headers_target_dir is defined in the calling packaging function
-	tar -c -f - -C "${kernel_work_dir}" "${rust_artifacts[@]}" | tar -xf - -C "${headers_target_dir}"
-	if [[ "${PIPESTATUS[0]}" -ne 0 || "${PIPESTATUS[1]}" -ne 0 ]]; then
-		exit_with_error "${EXTENSION}: failed to copy Rust artifacts into linux-headers"
+	_kernel_rust_distro_copy_to_headers "${rust_artifacts[@]}"
+}
+
+function _kernel_rust_distro_add_sources() {
+	# rust/ without build outputs, keeping the bindgen output and rust/helpers/*.bc,
+	# which do not depend on the build host.
+	declare -a rust_sources=()
+	mapfile -t rust_sources < <(cd "${kernel_work_dir}" && find rust -type f \
+		! -name '.*' ! -name '*.o' ! -name '*.rmeta' ! -name '*.so' ! -name '*.rlib' ! -name '*.a' ! -name '*.d')
+	if [[ ${#rust_sources[@]} -eq 0 ]]; then
+		exit_with_error "${EXTENSION}: no rust/ sources in the kernel tree"
 	fi
+
+	# The rustc commands of the kernel build, in build order, from kbuild's .cmd files;
+	# the target replays them in the headers directory, where @OBJTREE@ points.
+	local cmd_file target
+	declare -a rust_targets=()
+	for cmd_file in "${kernel_work_dir}/rust/".*.cmd; do
+		target="${cmd_file%.cmd}"
+		target="${target%/*}/${target##*/.}"
+		if [[ "${target}" =~ \.(o|so|rlib)$ && -f "${target}" ]] && grep -q '/rustc ' "${cmd_file}"; then
+			rust_targets+=("$(stat -c '%Y' "${target}") ${cmd_file}")
+		fi
+	done
+	if [[ ${#rust_targets[@]} -eq 0 ]]; then
+		exit_with_error "${EXTENSION}: no rustc commands in rust/.*.cmd"
+	fi
+	display_alert "Adding Rust sources to linux-headers" "${EXTENSION}: ${#rust_sources[@]} files, ${#rust_targets[@]} rustc commands" "info"
+	_kernel_rust_distro_copy_to_headers "${rust_sources[@]}"
+	while read -r _ cmd_file; do
+		sed -n "1{s/^savedcmd_[^:]*:= *//;s/;.*\$//;s|${kernel_work_dir}|@OBJTREE@|g;p}" "${cmd_file}"
+	done < <(printf '%s\n' "${rust_targets[@]}" | sort -n) > "${headers_target_dir}/rust/armbian-rustc.cmds"
+
+	# Runs from the linux-headers postinst, before the dkms hook (run-parts order).
+	# shellcheck disable=SC2154 # package_directory is defined in the calling packaging function
+	local hook="${package_directory}/etc/kernel/header_postinst.d/armbian-rust-crates"
+	mkdir -p "${hook%/*}"
+	cat <<- 'RUST_CRATES_HOOK' > "${hook}"
+		#!/bin/sh
+		# Build the Rust crates of linux-headers for out-of-tree Rust modules.
+		# Installed by the Armbian kernel-rust-distro extension.
+		set -e
+		hdr="/usr/src/linux-headers-$1"
+		[ -f "${hdr}/rust/armbian-rustc.cmds" ] || exit 0
+		cd "${hdr}"
+		echo "Building the Rust crates of linux-headers-$1 - please wait ..."
+		sed "s|@OBJTREE@|${hdr}|g" rust/armbian-rustc.cmds | while IFS= read -r cmd; do
+			RUSTC_BOOTSTRAP=1 sh -c "${cmd}"
+		done
+		rm -f rust/*.o rust/.*.d
+		echo "Done building the Rust crates of linux-headers-$1."
+	RUST_CRATES_HOOK
+	chmod 0755 "${hook}"
 }
 
 function custom_kernel_make_params__kernel_rust_distro() {
