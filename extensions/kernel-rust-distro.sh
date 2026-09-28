@@ -182,15 +182,17 @@ function _kernel_rust_distro_add_sources() {
 		exit_with_error "${EXTENSION}: no rust/ sources in the kernel tree"
 	fi
 
-	# The rustc commands of the kernel build, in build order, from kbuild's .cmd files;
-	# the target replays them in the headers directory, where @OBJTREE@ points.
+	# The rustc commands of the kernel build, from kbuild's .cmd files, in build order:
+	# make starts a crate after its dependencies are written, so the output mtimes order
+	# them; nanoseconds, because parallel jobs finish within one second.
+	# The target replays them in the headers directory, where @OBJTREE@ points.
 	local cmd_file target
 	declare -a rust_targets=()
 	for cmd_file in "${kernel_work_dir}/rust/".*.cmd; do
 		target="${cmd_file%.cmd}"
 		target="${target%/*}/${target##*/.}"
 		if [[ "${target}" =~ \.(o|so|rlib)$ && -f "${target}" ]] && grep -q '/rustc ' "${cmd_file}"; then
-			rust_targets+=("$(stat -c '%Y' "${target}") ${cmd_file}")
+			rust_targets+=("$(stat -c '%.9Y' "${target}") ${cmd_file}")
 		fi
 	done
 	if [[ ${#rust_targets[@]} -eq 0 ]]; then
