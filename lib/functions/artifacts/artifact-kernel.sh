@@ -268,8 +268,12 @@ function artifact_kernel_prepare_version() {
 	# The dbg package pairs with its image by artifact_version, so the version names the toolchain.
 	# We add _T here and do not enable kernel-version-toolchain.
 	# post_family_config runs after the framework enables extensions, and it can still set KERNEL_DBG_PACKAGE.
-	# We skip this when the extension already set _T.
-	if [[ "${KERNEL_DBG_PACKAGE:-"no"}" == "yes" && -z "${artifact_version_parts[_T]:-}" ]]; then
+	# We skip this when a hook already ordered _T, even if it then unset the value.
+	declare dbg_t_ordered="no" dbg_order_entry
+	for dbg_order_entry in "${artifact_version_part_order[@]}"; do
+		[[ "${dbg_order_entry#*-}" == "_T" ]] && dbg_t_ordered="yes"
+	done
+	if [[ "${KERNEL_DBG_PACKAGE:-"no"}" == "yes" && "${dbg_t_ordered}" == "no" ]]; then
 		declare dbg_toolchain_id="unknown"
 		if [[ -n "${dbg_compiler_version}" ]]; then
 			declare dbg_compiler_short
